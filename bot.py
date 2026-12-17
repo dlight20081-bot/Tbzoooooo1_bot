@@ -1,67 +1,255 @@
+import json
 import os
-import requests
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+# Enable logging
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
 
-# Public football data source, no API key required
-DATA_URL = "https://raw.githubusercontent.com/openfootball/football.json/master/2024-25/en.1.json"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+if not TOKEN:
+    raise ValueError("TELEGRAM_BOT_TOKEN environment variable is not set")
 
-def fetch_matches():
-    """Fetch match data from openfootball public JSON"""
+CACHE_DIR = "cache"
+NEWS_FILE = os.path.join(CACHE_DIR, "news.json")
+MATCHES_FILE = os.path.join(CACHE_DIR, "matches.json")
+LANG_FILE = "user_lang.json"
+TRANS_FILE = "translations.json"
+
+
+def load_translations():
+    with open(TRANS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_user_langs():
+    if not os.path.exists(LANG_FILE):
+        return {}
     try:
-        resp = requests.get(DATA_URL, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        matches = data.get("matches", [])
-
-        if not matches:
-            return "No match data available at the moment."
-
-        lines = ["📋 Recent/Upcoming Matches (Premier League):\n"]
-        for m in matches[:10]:
-            date = m.get("date", "TBD")
-            team1 = m.get("team1", "?")
-            team2 = m.get("team2", "?")
-            score = m.get("score", {})
-            ft = score.get("ft", [None, None]) if score else [None, None]
-
-            if ft[0] is not None and ft[1] is not None:
-                lines.append(f"{date} | {team1} {ft[0]}-{ft[1]} {team2}")
-            else:
-                lines.append(f"{date} | {team1} vs {team2}")
-
-        return "\n".join(lines)
+        with open(LANG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        return "Data fetch failed. Please try again later."
+        return {}
+
+
+def save_user_langs(langs):
+    with open(LANG_FILE, "w", encoding="utf-8") as f:
+        json.dump(langs, f, ensure_ascii=False, indent=2)
+
+
+def get_lang(user_id):
+    langs = load_user_langs()
+    return langs.get(str(user_id), "en")
+
+
+def set_lang(user_id, lang):
+    langs = load_user_langs()
+    langs[str(user_id)] = lang
+    save_user_langs(langs)
+
+
+def t(key, user_id):
+    """Translate key based on user language."""
+    lang = get_lang(user_id)
+    trans = load_translations()
+    return trans.get(key, {}).get(lang, key)
+
+
+def load_cache(filepath):
+    if not os.path.exists(filepath):
+        return []
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def main_menu_keyboard(user_id):
+    """Build main menu keyboard in user's language."""
+    lang = get_lang(user_id)
+    trans = load_translations()
+
+    matches_text = trans["menu_matches"][lang]
+    news_text = trans["menu_news"][lang]
+    lang_text = trans["menu_lang"][lang]
+
+    keyboard = [
+        [InlineKeyboardButton(matches_text, callback_data="menu_matches")],
+        [InlineKeyboardButton(news_text, callback_data="menu_news")],
+        [InlineKeyboardButton(lang_text, callback_data="menu_lang")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def back_keyboard(user_id):
+    lang = get_lang(user_id)
+    trans = load_translations()
+    back_text = trans["back"][lang]
+    keyboard = [[InlineKeyboardButton(back_text, callback_data="back_menu")]]
+    return InlineKeyboardMarkup(keyboard)
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    welcome = t("welcome", user_id)
     await update.message.reply_text(
-        "Welcome to Football Info Bot!\n\n"
-        "Available commands:\n"
-        "/scores - View recent/upcoming match scores\n"
-        "/help - Show help information\n\n"
-        "This bot provides football match information."
+        welcome,
+        reply_markup=main_menu_keyboard(user_id)
     )
 
-async def scores(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Fetching match data...")
-    result = fetch_matches()
-    await update.message.reply_text(result)
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Football Info Bot Help\n\n"
-        "/start - Show main menu\n"
-        "/scores - View match scores/schedule\n"
-        "/help - Show this help message\n\n"
-        "Data source: openfootball public dataset"
+async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    welcome = t("welcome", user_id)
+    await query.edit_message_text(
+        welcome,
+        reply_markup=main_menu_keyboard(user_id)
     )
 
-if __name__ == '__main__':
-    app = ApplicationBuilder().token(TOKEN).build()
+
+async def show_matches(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    lang = get_lang(user_id)
+    trans = load_translations()
+
+    matches = load_cache(MATCHES_FILE)
+
+    if not matches:
+        text = trans["no_data"][lang]
+        await query.edit_message_text(text, reply_markup=back_keyboard(user_id))
+        return
+
+    header = trans["matches_header"][lang]
+    source = trans["source_note"][lang]
+    lines = [header, ""]
+
+    for i, item in enumerate(matches[:8], 1):
+        title = item.get("title", "No title")
+        lines.append(f"{i}. {title}")
+
+    lines.append("")
+    lines.append(source)
+
+    text = "\n".join(lines)
+    # Telegram message limit is 4096 chars
+    if len(text) > 4000:
+        text = text[:3997] + "..."
+
+    await query.edit_message_text(text, reply_markup=back_keyboard(user_id))
+
+
+async def show_news(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    lang = get_lang(user_id)
+    trans = load_translations()
+
+    news = load_cache(NEWS_FILE)
+
+    if not news:
+        text = trans["no_data"][lang]
+        await query.edit_message_text(text, reply_markup=back_keyboard(user_id))
+        return
+
+    header = trans["news_header"][lang]
+    source = trans["source_note"][lang]
+    lines = [header, ""]
+
+    for i, item in enumerate(news[:10], 1):
+        title = item.get("title", "No title")
+        lines.append(f"{i}. {title}")
+
+    lines.append("")
+    lines.append(source)
+
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:3997] + "..."
+
+    await query.edit_message_text(text, reply_markup=back_keyboard(user_id))
+
+
+async def show_lang_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    lang = get_lang(user_id)
+    trans = load_translations()
+
+    text = "Choose language / Elige idioma:"
+    keyboard = [
+        [
+            InlineKeyboardButton("English", callback_data="set_lang_en"),
+            InlineKeyboardButton("Español", callback_data="set_lang_es"),
+        ],
+        [InlineKeyboardButton(trans["back"][lang], callback_data="back_menu")],
+    ]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def set_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+
+    data = query.data
+    if data == "set_lang_en":
+        set_lang(user_id, "en")
+    elif data == "set_lang_es":
+        set_lang(user_id, "es")
+
+    lang = get_lang(user_id)
+    trans = load_translations()
+    confirm = trans["lang_set"][lang]
+    welcome = trans["welcome"][lang]
+
+    await query.edit_message_text(
+        f"{confirm}\n\n{welcome}",
+        reply_markup=main_menu_keyboard(user_id)
+    )
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+
+    if data == "menu_matches":
+        await show_matches(update, context)
+    elif data == "menu_news":
+        await show_news(update, context)
+    elif data == "menu_lang":
+        await show_lang_menu(update, context)
+    elif data == "back_menu":
+        await show_menu(update, context)
+    elif data in ("set_lang_en", "set_lang_es"):
+        await set_language(update, context)
+
+
+def main():
+    app = Application.builder().token(TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("scores", scores))
-    app.add_handler(CommandHandler("help", help_command))
-    app.run_polling()
+    app.add_handler(CallbackQueryHandler(button_handler))
+
+    logger.info("Bot starting with long polling...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
